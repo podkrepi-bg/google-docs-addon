@@ -10,7 +10,7 @@ An internal add-on for the [Podkrepi.bg](https://podkrepi.bg) team. Campaign coo
 
 It doesn't publish campaigns, and after creating one it changes only the description and the images in it. If somebody edits the description on the site, the sync stops until a coordinator chooses which text to keep.
 
-To use it, a coordinator needs the add-on installed, and a Podkrepi.bg user with the same Google email and the `view-supporters` role. The document must be shared with the account that runs the timer.
+To use it, a coordinator needs the add-on installed, and a Podkrepi.bg user with the same Google email and the `view-supporters` role. The account that runs the timer needs **edit** access to the document.
 
 ## How it works
 
@@ -23,6 +23,7 @@ Everything runs in this Apps Script project and uses the existing endpoints of `
 |---|---|
 | `src/main.js` | Menu and the functions that the sidebar calls |
 | `src/sync.js` | The timer, and copying one document to its campaign |
+| `src/links.js` | Which document belongs to which campaign, stored on the Google Drive files |
 | `src/converter.js` | Google document to HTML, and comparing two texts |
 | `src/auth.js`, `src/api.js` | Sign-in and API calls |
 
@@ -60,7 +61,7 @@ Publishing on the Marketplace needs a standard Google Cloud project instead. In 
 
 You don't have to add these by hand: `setUpDevelopment` or `setUpProduction` in `src/sync.js` fills in the first four and starts the timer. It also sets `GOOGLE_SIGN_IN`, which signs in through the API's `provider-login` with the user's Google account, so no Keycloak client is needed. The API then receives a Google token that can also read the user's documents, which is accepted because the add-on is internal. `SYNC_ACCOUNT` is optional: the sidebar shows it when the timer can't open a document.
 
-The script also keeps its links there, in properties that start with `link:`. Don't edit those by hand.
+The link between a document and its campaign is stored on the Google Drive file of the document, in properties that only this add-on can read (`appProperties`). Earlier versions used script properties that start with `link:`. The two setup functions move those.
 
 ### 3. Keycloak client (only without `GOOGLE_SIGN_IN`)
 
@@ -78,7 +79,7 @@ The redirect URI is `https://script.google.com/macros/d/SCRIPT_ID/usercallback`.
 Use a shared team account, because the timer stops when its account is removed. The account needs:
 
 - edit access to this script
-- access to the campaign documents, for example through one shared drive
+- edit access to the campaign documents, for example through one shared drive
 - a Podkrepi.bg user with the `view-supporters` role
 
 Signed in to Google as that account, open the script editor and run `setUpDevelopment` or `setUpProduction`. The log should end with "Podkrepi.bg access works."
@@ -98,6 +99,7 @@ For the team, publish it on the Google Workspace Marketplace as **Private**. Tha
 ## Limits
 
 - Text of about 50,000 Cyrillic characters, because the API accepts requests of up to 100 KB.
-- About 60 linked drafts at a time. The timer makes one Google request per draft each minute, and Google allows 100,000 a day.
+- A few hundred linked drafts at a time, because their status has to fit in one cache entry of 100 KB. The timer finds them all with one search each minute.
+- A new link can take a few minutes to show up in Google's search. The sidebar does the first sync itself.
 - Tables become paragraphs. Footnotes, drawings and equations are left out. The sidebar lists what was changed.
 - Copied images are stored with the role `document`, so that they don't also appear in the campaign's photo gallery. When an image is removed from the document, the add-on also deletes its file. It recognises its own files by their name, a hash of the image.

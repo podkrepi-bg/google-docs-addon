@@ -22,7 +22,7 @@ function linked(description = '<p>old</p>') {
     document.modifiedTime += '1'
     document.body = documentOf(...content.map((item) => (typeof item === 'string' ? paragraph(item) : item)))
   }
-  return { ...fake, tick, edit, campaign: world.campaigns.c1, link: () => JSON.parse(world.properties['link:doc-1']) }
+  return { ...fake, tick, edit, campaign: world.campaigns.c1, link: () => context.getLink().data, saved: () => world.documents['doc-1'].appProperties }
 }
 const patches = (world) => world.requests.filter((request) => request.method === 'patch').length
 
@@ -46,9 +46,10 @@ test('copies an edit within a minute and is idle otherwise', () => {
   edit('second')
   tick()
   assert.equal(campaign.description, '<p>second</p>')
+  tick()
   world.requests.length = 0
   tick()
-  assert.deepEqual(world.requests.map((request) => new URL(request.url).host), ['www.googleapis.com'])
+  assert.deepEqual(world.requests.map((request) => new URL(request.url).pathname), ['/drive/v3/files'])
 })
 
 test('never changes a published campaign, also not by hand', () => {
@@ -77,11 +78,11 @@ test('does not overwrite a campaign that is published during a sync', () => {
 })
 
 test('pauses published campaigns without an edit', () => {
-  const { world, campaign, tick, link } = linked()
+  const { world, campaign, tick, saved } = linked()
   campaign.state = 'active'
   world.now += 60 * MINUTE
   tick()
-  assert.equal(link().status, 'paused')
+  assert.equal(saved().status, 'paused')
 })
 
 test('stops on text edited on the site until told to overwrite it', () => {
@@ -113,7 +114,7 @@ test('its own text is no conflict when the answer of the API got lost', () => {
   assert.equal(campaign.description, '<p>third</p>')
 })
 
-test('keeps the campaign text when the document is empty, too long, or gone', () => {
+test('keeps the campaign text when the document is empty or too long', () => {
   const { world, campaign, tick, edit, link } = linked()
   const expectError = (code) => {
     world.now += 10 * MINUTE
@@ -127,8 +128,6 @@ test('keeps the campaign text when the document is empty, too long, or gone', ()
   expectError('document_too_long')
   edit('ж'.repeat(55000)) // short enough for the site, too large for the API
   expectError('document_too_long')
-  delete world.documents['doc-1']
-  expectError('document_not_accessible')
 })
 
 test('uploads each image once and uses its address on the site', () => {
@@ -212,8 +211,10 @@ test('a crash is shown without the address of the image, spares the others, and 
   const fake = linked()
   const { context, world, campaign, tick, link } = fake
   world.campaigns.c2 = { id: 'c2', title: 'Other', state: 'draft', description: 'old', campaignFiles: [] }
-  world.documents.zzz = { modifiedTime: 'y', body: documentOf(paragraph('other')) }
-  world.properties['link:zzz'] = JSON.stringify({ ...link(), campaignId: 'c2', modifiedTime: 'x', written: [context.fingerprint('old')] })
+  world.documents.zzz = {
+    modifiedTime: 'y', body: documentOf(paragraph('other')),
+    appProperties: { ...fake.saved(), docId: 'zzz', campaignId: 'c2', written: context.fingerprint('old') },
+  }
   addImage(fake, 'second', 'https://broken/secret')
   tick()
   assert.equal(world.campaigns.c2.description, '<p>other</p>')
@@ -231,13 +232,12 @@ test('a crash is shown without the address of the image, spares the others, and 
 })
 
 test('one broken document does not stop the others, and is retried later', () => {
-  const { context, world, campaign, tick, edit } = linked()
-  world.properties['link:aaa'] = JSON.stringify({ ...JSON.parse(world.properties['link:doc-1']), campaignId: 'gone', modifiedTime: 'x' })
-  world.documents.aaa = { modifiedTime: 'y', body: {} }
+  const { context, world, campaign, tick, edit, saved } = linked()
+  world.documents.aaa = { modifiedTime: 'y', body: {}, appProperties: { ...saved(), docId: 'aaa', campaignId: 'gone' } }
   edit('second')
   tick()
   assert.equal(campaign.description, '<p>second</p>')
-  assert.equal(JSON.parse(world.properties['link:aaa']).lastError, 'campaign_not_found')
+  assert.equal(context.readStates().aaa.lastError, 'campaign_not_found')
   world.requests.length = 0
   tick()
   assert.ok(!world.requests.some((request) => request.url.includes('gone')))
@@ -273,9 +273,92 @@ test('links only drafts that no other document uses', () => {
   world.campaigns.c2 = { id: 'c2', title: 'Two', state: 'draft', description: '' }
   world.campaigns.c3 = { id: 'c3', title: 'Three', state: 'active', description: 'live' }
   assert.deepEqual(plain(context.getCampaignOptions().data), [{ id: 'c2', name: 'Two' }])
-  world.properties['link:other'] = world.properties['link:doc-1']
   context.unlinkCampaign()
+  assert.deepEqual(world.documents['doc-1'].appProperties, {})
+  world.documents.other = { modifiedTime: '1', body: {}, appProperties: { docId: 'other', campaignId: 'c1', status: 'active' } }
+  context.syncChangedDocuments()
   assert.equal(context.linkCampaign('c1', 't.0').code, 'campaign_already_linked')
   assert.equal(context.linkCampaign('c3', 't.0').code, 'campaign_not_draft')
   assert.equal(world.campaigns.c3.description, 'live')
+})
+
+test('says so when the timer cannot open or change the document', () => {
+  const { world, campaign, tick, edit, link } = linked()
+  world.documents['doc-1'].readOnly = true
+  edit('second')
+  tick()
+  assert.equal(link().lastError, 'document_not_editable')
+  assert.equal(campaign.description, '<p>first</p>')
+
+  world.documents['doc-1'].readOnly = false
+  world.now += 10 * MINUTE
+  tick()
+  assert.equal(link().status, 'active')
+  world.documents['doc-1'].notShared = true
+  tick()
+  assert.equal(link().status, 'active', 'the search can be late')
+  world.now += 20 * MINUTE
+  tick()
+  assert.equal(link().lastError, 'document_not_accessible')
+})
+
+test('a copy of a linked document does not touch the campaign', () => {
+  const { context, world, campaign, tick } = linked()
+  world.documents.copy = { ...world.documents['doc-1'], modifiedTime: '9', body: documentOf(paragraph('copy')) }
+  tick()
+  assert.equal(campaign.description, '<p>first</p>')
+  assert.equal(context.readLink('copy'), null)
+})
+
+test('copies an edit that was made during a sync', () => {
+  const { world, campaign, tick, edit } = linked()
+  edit('second')
+  world.respond = (method) => {
+    if (method === 'patch') edit('third')
+    return null
+  }
+  tick()
+  world.respond = null
+  assert.equal(campaign.description, '<p>second</p>')
+  tick()
+  assert.equal(campaign.description, '<p>third</p>')
+})
+
+test('a lost cache changes nothing', () => {
+  const { world, campaign, tick, edit, link } = linked()
+  const before = patches(world)
+  world.cache = {}
+  tick()
+  assert.equal(patches(world), before)
+  assert.equal(link().status, 'active')
+  world.cache = {}
+  edit('second')
+  tick()
+  assert.equal(campaign.description, '<p>second</p>')
+})
+
+test('finds the documents on all pages of the search', () => {
+  const { context, world } = linked()
+  world.pageSize = 2
+  for (const id of ['d2', 'd3', 'd4', 'd5']) {
+    world.documents[id] = { modifiedTime: '1', appProperties: { docId: id, campaignId: id, status: 'active' } }
+  }
+  assert.equal(context.findLinkedDocuments().length, 5)
+})
+
+test('moves the links of the earlier version, and keeps those that fail', () => {
+  const { context, world } = load({
+    campaigns: { c1: { id: 'c1', title: 'One', state: 'draft', description: '<p>first</p>', campaignFiles: [] } },
+    documents: { 'doc-1': { modifiedTime: '1', body: documentOf(paragraph('second')) } },
+  })
+  const old = {
+    campaignId: 'c1', title: 'One', tabId: 't.0', status: 'error', lastError: 'x', warnings: [], attemptedAt: 5,
+    lastSyncedAt: '2027-01-01T00:00:00.000Z', modifiedTime: '1', written: [context.fingerprint('<p>first</p>')],
+  }
+  world.properties['link:doc-1'] = JSON.stringify(old)
+  world.properties['link:gone'] = JSON.stringify(old)
+  context.moveLinksToDrive()
+  assert.deepEqual(Object.keys(world.properties).filter((key) => key.startsWith('link:')), ['link:gone'])
+  context.syncChangedDocuments()
+  assert.equal(world.campaigns.c1.description, '<p>second</p>')
 })

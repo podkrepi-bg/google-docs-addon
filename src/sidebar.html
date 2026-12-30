@@ -107,6 +107,7 @@
           not_connected: 'Сесията е изтекла. Влезте отново.',
           forbidden: 'Профилът Ви няма права на координатор.',
           document_not_accessible: 'Споделете документа с профила за синхронизация:',
+          document_not_editable: 'Дайте право за редактиране на документа на профила за синхронизация:',
           document_already_linked: 'Документът вече е свързан с кампания.',
           document_empty: 'Документът е празен.',
           document_too_long: 'Текстът е твърде дълъг.',
@@ -159,6 +160,7 @@
           not_connected: 'Your session has expired. Sign in again.',
           forbidden: 'Your account is not a coordinator.',
           document_not_accessible: 'Share this document with the sync account:',
+          document_not_editable: 'Give the sync account edit access to the document:',
           document_already_linked: 'This document is already linked to a campaign.',
           document_empty: 'The document is empty.',
           document_too_long: 'The text is too long.',
@@ -271,7 +273,7 @@
         }
         if (link.status === 'paused' && draft) status = t.resumable
         if (link.status === 'error' && link.lastError) status += t[link.lastError] || ''
-        if (link.lastError === 'document_not_accessible') status += ' ' + state.syncAccount
+        if (['document_not_accessible', 'document_not_editable'].includes(link.lastError)) status += ' ' + state.syncAccount
         if (link.status === 'error' && link.errorDetail) status += ' (' + link.errorDetail + ')'
         $('status').textContent = status
         $('status').classList.toggle('bad', ['conflict', 'error'].includes(link.status))

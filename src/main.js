@@ -51,25 +51,45 @@ function isConnected() {
 
 /** The link of this document with the current state of its campaign */
 function getLink() {
-  const link = readLink(activeDocumentId())
-  if (!link) return { ok: false, code: 'document_not_linked' }
-  const campaign = readCampaign(link.campaignId)
-  if (!campaign.ok) return campaign
-  const { id, title, state } = campaign.data
-  const timer = readTimer()
-  const timerStopped = Date.now() - (timer.ranAt || 0) > 15 * 60 * 1000
-  return {
-    ok: true,
-    data: {
-      // The timer notices a published campaign only when it next looks at it
-      status: state === 'draft' ? link.status : 'paused',
-      lastError: link.lastError,
-      errorDetail: link.errorDetail || '',
-      lastSyncedAt: link.lastSyncedAt,
-      warnings: link.warnings,
-      timerProblem: timerStopped || Boolean(timer.error),
-      campaign: { id, title, state },
-    },
+  return withErrorCode(() => {
+    const docId = activeDocumentId()
+    const link = readLink(docId)
+    if (!link) return { ok: false, code: 'document_not_linked' }
+    const campaign = readCampaign(link.campaignId)
+    if (!campaign.ok) return campaign
+    const { id, title, state } = campaign.data
+    const timer = readTimer()
+    const longAgo = (/** @type {number} */ time) => Date.now() - time > 15 * 60 * 1000
+    const timerProblem = longAgo(timer.ranAt || 0) || Boolean(timer.error)
+
+    const { lastError, errorDetail, warnings, seenAt } = readStates()[docId] || {}
+    let error = lastError
+    // The timer finds only the documents that its account can open
+    const unseen = link.lastSyncedAt && longAgo(Date.parse(link.lastSyncedAt)) && longAgo(seenAt || 0)
+    if (link.status === 'active' && !error && !timerProblem && unseen) error = 'document_not_accessible'
+    return {
+      ok: true,
+      data: {
+        // The timer notices a published campaign only when it next looks at it
+        status: state !== 'draft' ? 'paused' : error ? 'error' : link.status,
+        lastError: error || null,
+        errorDetail: (error && errorDetail) || '',
+        lastSyncedAt: link.lastSyncedAt,
+        warnings: warnings || [],
+        timerProblem,
+        campaign: { id, title, state },
+      },
+    }
+  })
+}
+
+/** @param {() => ApiResult} action @returns {ApiResult} */
+function withErrorCode(action) {
+  try {
+    return action()
+  } catch (/** @type {any} */ error) {
+    console.error(error)
+    return { ok: false, code: error.code || 'unexpected_error' }
   }
 }
 
@@ -77,7 +97,7 @@ function getLink() {
 function getCampaignOptions() {
   const campaigns = callApi('get', '/campaign/list-all')
   if (!campaigns.ok) return campaigns
-  const linked = Object.values(readLinks()).map((link) => link.campaignId)
+  const linked = Object.values(readStates()).map((state) => state.campaignId)
   return {
     ok: true,
     data: campaigns.data
@@ -114,44 +134,44 @@ function getFormOptions() {
 
 /** @param {{title: string, campaignTypeId: string, beneficiaryId: string, organizerId: string, targetAmount: number, tabId: string}} form */
 function createCampaign({ tabId, ...form }) {
-  if (readLink(activeDocumentId())) return { ok: false, code: 'document_already_linked' }
-  // The signed-in user becomes the coordinator
-  const created = callApi('post', '/campaign/create-campaign', {
-    ...form,
-    slug: createSlug(form.title),
-    essence: '',
-    description: '',
-    targetAmount: Math.round(form.targetAmount * 100),
-    currency: 'EUR',
-    state: 'draft',
+  return withErrorCode(() => {
+    if (readLink(activeDocumentId())) return { ok: false, code: 'document_already_linked' }
+    // The signed-in user becomes the coordinator
+    const created = callApi('post', '/campaign/create-campaign', {
+      ...form,
+      slug: createSlug(form.title),
+      essence: '',
+      description: '',
+      targetAmount: Math.round(form.targetAmount * 100),
+      currency: 'EUR',
+      state: 'draft',
+    })
+    return created.ok ? startSync(created.data, tabId) : created
   })
-  return created.ok ? startSync(created.data, tabId) : created
 }
 
 /** @param {string} campaignId @param {string} tabId */
 function linkCampaign(campaignId, tabId) {
-  if (readLink(activeDocumentId())) return { ok: false, code: 'document_already_linked' }
-  if (Object.values(readLinks()).some((link) => link.campaignId === campaignId)) {
-    return { ok: false, code: 'campaign_already_linked' }
-  }
-  const campaign = readCampaign(campaignId)
-  if (!campaign.ok) return campaign
-  if (campaign.data.state !== 'draft') return { ok: false, code: 'campaign_not_draft' }
-  return startSync(campaign.data, tabId)
+  return withErrorCode(() => {
+    if (readLink(activeDocumentId())) return { ok: false, code: 'document_already_linked' }
+    // If the cache was just lost this misses a link. The two documents then end in a conflict.
+    if (Object.values(readStates()).some((state) => state.campaignId === campaignId)) {
+      return { ok: false, code: 'campaign_already_linked' }
+    }
+    const campaign = readCampaign(campaignId)
+    if (!campaign.ok) return campaign
+    if (campaign.data.state !== 'draft') return { ok: false, code: 'campaign_not_draft' }
+    return startSync(campaign.data, tabId)
+  })
 }
 
-/** @param {any} campaign @param {string} tabId */
+/** @param {any} campaign @param {string} tabId @returns {ApiResult} */
 function startSync(campaign, tabId) {
   saveLink(activeDocumentId(), {
     campaignId: campaign.id,
-    title: campaign.title,
     tabId,
     status: 'active',
-    lastError: null,
-    warnings: [],
     lastSyncedAt: null,
-    attemptedAt: 0,
-    modifiedTime: null,
     // The coordinator agreed to replace this text
     written: [fingerprint(campaign.description)],
   })
@@ -160,23 +180,28 @@ function startSync(campaign, tabId) {
   return synced.ok ? synced : getLink()
 }
 
-/** @param {boolean} overwrite replace a description that was edited on the site */
+/** @param {boolean} overwrite replace a description that was edited on the site @returns {ApiResult} */
 function syncNow(overwrite) {
-  const docId = activeDocumentId()
-  const done = withScriptLock(20000, () => {
-    const link = readLink(docId)
-    return link && syncDocument(docId, link, { overwrite })
+  return withErrorCode(() => {
+    const docId = activeDocumentId()
+    const done = withScriptLock(20000, () => {
+      const link = readLink(docId)
+      if (link) syncDocument(docId, link, { overwrite })
+      return true
+    })
+    return done ? getLink() : { ok: false, code: 'busy' }
   })
-  return done ? getLink() : { ok: false, code: 'busy' }
 }
 
-/** The campaign stays as it is */
+/** The campaign stays as it is. @returns {ApiResult} */
 function unlinkCampaign() {
-  const done = withScriptLock(20000, () => {
-    PropertiesService.getScriptProperties().deleteProperty(LINK_PREFIX + activeDocumentId())
-    return true
+  return withErrorCode(() => {
+    const done = withScriptLock(20000, () => {
+      deleteLink(activeDocumentId())
+      return true
+    })
+    return done ? { ok: true, data: null } : { ok: false, code: 'busy' }
   })
-  return done ? { ok: true, data: null } : { ok: false, code: 'busy' }
 }
 
 function activeDocumentId() {

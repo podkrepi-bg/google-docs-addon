@@ -3,7 +3,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 
-const FILES = ['main.js', 'auth.js', 'api.js', 'converter.js', 'sync.js']
+const FILES = ['main.js', 'auth.js', 'api.js', 'converter.js', 'links.js', 'sync.js']
 
 /** Loads the Apps Script files, which share one global scope, with a fake Google and Podkrepi.bg */
 function load({ connected = true, campaigns = {}, documents = {} } = {}) {
@@ -14,6 +14,7 @@ function load({ connected = true, campaigns = {}, documents = {} } = {}) {
     requests: [],
     uploads: 0,
     cache: {},
+    pageSize: 100,
     log: [],
     googleUser: { sub: '1', email: 'a@example.org', name: 'A', picture: 'https://picture/a' },
     lockTaken: false,
@@ -51,13 +52,34 @@ function load({ connected = true, campaigns = {}, documents = {} } = {}) {
 
   function answer(url, { method = 'get', payload }) {
     if (url.startsWith('https://image/')) return [200, '', blob(url, { gif: 'image/gif', heic: 'image/heic' }[url.split('.').pop()] || 'image/png')]
+    if (url.startsWith('https://www.googleapis.com/drive/v3/files?')) {
+      const wanted = [...new URL(url).searchParams.get('q').matchAll(/key='status' and value='(\w+)'/g)].map((match) => match[1])
+      const files = Object.entries(world.documents)
+        .filter(([, document]) => !document.notShared && wanted.includes((document.appProperties || {}).status))
+        .map(([id, { modifiedTime, appProperties }]) => ({ id, modifiedTime, appProperties }))
+      const start = Number(new URL(url).searchParams.get('pageToken') || 0)
+      const end = start + world.pageSize
+      return [200, { files: files.slice(start, end), nextPageToken: end < files.length ? String(end) : undefined }]
+    }
     const google = url.match(/googleapis\.com\/(?:drive\/v3\/files|v1\/documents)\/([\w-]+)\?/)
     if (google) {
       const document = world.documents[google[1]]
       if (!document) return [404, '{}']
-      if (!url.includes('docs.')) return [200, { modifiedTime: document.modifiedTime }]
-      world.beforeDocumentRead()
-      return [200, document.body]
+      if (url.includes('docs.')) {
+        world.beforeDocumentRead()
+        return [200, document.body]
+      }
+      if (method === 'patch') {
+        if (document.readOnly) return [403, '{}']
+        const properties = { ...document.appProperties, ...JSON.parse(payload).appProperties }
+        document.appProperties = Object.fromEntries(Object.entries(properties).filter(([, value]) => value !== null))
+        for (const [key, value] of Object.entries(document.appProperties)) {
+          if (Buffer.byteLength(key + value) > 124) return [400, 'Property too long: ' + key]
+        }
+        // The worst case: Google counts a property as a modification
+        document.modifiedTime += 'p'
+      }
+      return [200, { appProperties: document.appProperties }]
     }
     if (url.endsWith('/oauth2/v3/userinfo')) return [200, world.googleUser]
     const route = url.replace(/^https:\/\/(site|podkrepi\.bg)\/api\/v1/, '')
@@ -102,16 +124,15 @@ function load({ connected = true, campaigns = {}, documents = {} } = {}) {
     tryLock: () => !world.lockTaken && (world.lockTaken = true),
     releaseLock: () => (world.lockTaken = false),
   }
+  const cache = (prefix) => ({
+    get: (key) => world.cache[prefix + key] ?? null,
+    put: (key, value) => (world.cache[prefix + key] = value),
+    remove: (key) => delete world.cache[prefix + key],
+  })
   const context = vm.createContext({
     console: { error() {}, warn() {} },
     OAuth2: { createService: () => service },
-    CacheService: {
-      getUserCache: () => ({
-        get: (key) => world.cache[key] ?? null,
-        put: (key, value) => (world.cache[key] = value),
-        remove: (key) => delete world.cache[key],
-      }),
-    },
+    CacheService: { getUserCache: () => cache('user:'), getScriptCache: () => cache('script:') },
     LockService: { getUserLock() {}, getScriptLock: () => lock },
     PropertiesService: {
       getUserProperties() {},

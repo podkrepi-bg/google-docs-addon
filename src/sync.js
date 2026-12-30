@@ -1,19 +1,11 @@
 /**
  * Copies linked documents to the descriptions of their draft campaigns.
  *
- * Google Docs has no edit event, so one time-driven trigger, owned by a shared account, checks
- * the linked documents every minute. Coordinators don't need the document or the sidebar open.
- * The links are script properties, shared between the coordinators and the trigger.
- *
- * @typedef {{
- *   campaignId: string, title: string, tabId: string | null,
- *   status: 'active' | 'paused' | 'conflict' | 'error', lastError: string | null,
- *   warnings: string[], lastSyncedAt: string | null, attemptedAt: number,
- *   modifiedTime: string | null, written: string[], errorDetail?: string,
- * }} CampaignLink
+ * Google Docs has no edit event, so one time-driven trigger, owned by a shared account, looks
+ * for changed documents every minute. Coordinators don't need the document or the sidebar open.
+ * See links.js for where the links are kept.
  */
 
-const LINK_PREFIX = 'link:'
 const TIMER_PROPERTY = 'timer'
 /** Same limit as the campaign form of the site */
 const MAX_DESCRIPTION_LENGTH = 60000
@@ -30,6 +22,7 @@ function setUpTimer() {
   if (!ScriptApp.getProjectTriggers().some((item) => item.getHandlerFunction() === handler)) {
     ScriptApp.newTrigger(handler).timeBased().everyMinutes(1).create()
   }
+  withScriptLock(20000, moveLinksToDrive)
   Logger.log(
     getPodkrepiService().hasAccess()
       ? 'The timer is running.'
@@ -95,11 +88,13 @@ function syncChangedDocuments() {
       if (!getPodkrepiService().hasAccess()) {
         error = 'not_connected'
       } else {
+        const documents = findLinkedDocuments()
+        markSeen(documents)
         const cleanup = started - (timer.cleanedAt || 0) >= CLEANUP_MS
-        if (cleanup && pausePublished()) timer.cleanedAt = started
-        for (const { docId, link, modifiedTime } of findChangedDocuments()) {
+        if (cleanup && pausePublished(documents)) timer.cleanedAt = started
+        for (const document of documents.filter(needsSync)) {
           if (Date.now() - started > MAX_RUN_MS) break
-          syncDocument(docId, link, { modifiedTime })
+          syncDocument(document.docId, document.link, { modifiedTime: document.modifiedTime })
         }
       }
     } catch (exception) {
@@ -110,33 +105,19 @@ function syncChangedDocuments() {
   })
 }
 
-/** Links whose document changed since the last sync, and failed ones that are due for a retry */
-function findChangedDocuments() {
-  const links = Object.entries(readLinks()).filter(([, link]) =>
-    ['active', 'error'].includes(link.status),
-  )
-  if (!links.length) return []
-  const files = googleFetchAll(
-    links.map(
-      ([docId]) =>
-        `https://www.googleapis.com/drive/v3/files/${docId}?fields=modifiedTime&supportsAllDrives=true`,
-    ),
-  )
-  return links
-    .map(([docId, link], index) => ({
-      docId,
-      link,
-      modifiedTime: files[index].ok ? files[index].data.modifiedTime : null,
-    }))
-    .filter(({ link, modifiedTime }) => {
-      const retry = Date.now() - link.attemptedAt >= RETRY_MS
-      if (link.status === 'error' || !modifiedTime) return retry
-      return modifiedTime !== link.modifiedTime
-    })
+/** Changed since the last sync, or failed and due for a retry. @param {LinkedDocument} document */
+function needsSync({ docId, link, modifiedTime }) {
+  if (link.status !== 'active') return false
+  const state = readStates()[docId] || {}
+  if (state.lastError) return Date.now() - (state.attemptedAt || 0) >= RETRY_MS
+  return modifiedTime !== state.modifiedTime
 }
 
-/** Stops checking documents of campaigns that were published or deleted. False if it failed. */
-function pausePublished() {
+/**
+ * Stops checking documents of campaigns that were published or deleted. False if it failed.
+ * @param {LinkedDocument[]} documents
+ */
+function pausePublished(documents) {
   const campaigns = callApi('get', '/campaign/list-all')
   if (!campaigns.ok) return false
   const drafts = new Set(
@@ -144,9 +125,13 @@ function pausePublished() {
       .filter((/** @type {any} */ campaign) => campaign.state === 'draft')
       .map((/** @type {any} */ campaign) => campaign.id),
   )
-  for (const [docId, link] of Object.entries(readLinks())) {
-    if (!drafts.has(link.campaignId) && link.status !== 'paused') {
-      saveLink(docId, { ...link, status: 'paused', lastError: null })
+  for (const document of documents) {
+    if (drafts.has(document.link.campaignId)) continue
+    try {
+      document.link = saveLink(document.docId, { ...document.link, status: 'paused' })
+    } catch (error) {
+      // Each sync checks the campaign as well, so nothing is copied in the meantime
+      console.error(error)
     }
   }
   return true
@@ -156,25 +141,32 @@ function pausePublished() {
  * Must be called with the script lock.
  * @param {string} docId
  * @param {CampaignLink} link
- * @param {{modifiedTime?: string | null, overwrite?: boolean}} options overwrite replaces a
+ * @param {{modifiedTime?: string, overwrite?: boolean}} options overwrite replaces a
  *   description that was edited on the site
- * @returns {CampaignLink}
  */
-function syncDocument(docId, link, options) {
+function syncDocument(docId, link, { modifiedTime, overwrite = false }) {
+  /** @type {SyncResult} */
+  let result
   try {
-    return copyDocument(docId, link, options)
-  } catch (error) {
+    result = copyDocument(docId, link, overwrite)
+  } catch (/** @type {any} */ error) {
     // One broken document must not stop the others
     console.error(error)
-    // Read again: the run may have saved the text that it was about to write
-    return saveLink(docId, {
-      ...(readLink(docId) || link),
-      status: 'error',
-      lastError: 'unexpected_error',
-      errorDetail: describeError(error),
-      attemptedAt: Date.now(),
-    })
+    result = error.code
+      ? { lastError: error.code }
+      : { lastError: 'unexpected_error', errorDetail: describeError(error) }
   }
+  const { linkSaved, ...state } = result
+  saveState(docId, {
+    lastError: null,
+    errorDetail: '',
+    ...state,
+    campaignId: link.campaignId,
+    attemptedAt: Date.now(),
+    // Saving the link can change the modified time of the document. That can't be told apart from
+    // an edit made at the same moment, so the next run looks at the document once more.
+    modifiedTime: linkSaved ? undefined : modifiedTime,
+  })
 }
 
 /** Without the paths of addresses, because Google's image links work for anybody. @param {any} error */
@@ -182,17 +174,27 @@ function describeError(error) {
   return String(error).replace(/(https?:\/\/[^/\s]+)\S*/g, '$1').slice(0, 300)
 }
 
-/** @param {string} docId @param {CampaignLink} link @param {{modifiedTime?: string | null, overwrite?: boolean}} options @returns {CampaignLink} */
-function copyDocument(docId, link, { modifiedTime = null, overwrite = false }) {
-  const update = (/** @type {Partial<CampaignLink>} */ changes) =>
-    (link = saveLink(docId, { ...link, attemptedAt: Date.now(), errorDetail: '', ...changes }))
-  const fail = (/** @type {string} */ code) => update({ status: 'error', lastError: code })
+/**
+ * @typedef {{lastError?: string, errorDetail?: string, warnings?: string[], linkSaved?: boolean}} SyncResult
+ * @param {string} docId @param {CampaignLink} link @param {boolean} overwrite @returns {SyncResult}
+ */
+function copyDocument(docId, link, overwrite) {
+  let linkSaved = false
+  const update = (/** @type {Partial<CampaignLink>} */ changes) => {
+    link = saveLink(docId, { ...link, ...changes })
+    linkSaved = true
+  }
+  const stop = (/** @type {CampaignLink['status']} */ status) => {
+    if (link.status !== status) update({ status })
+    return { linkSaved }
+  }
+  const fail = (/** @type {string} */ code) => ({ lastError: code })
 
   const campaign = readCampaign(link.campaignId)
   if (!campaign.ok) return fail(campaign.code)
-  if (campaign.data.state !== 'draft') return update({ status: 'paused', lastError: null })
+  if (campaign.data.state !== 'draft') return stop('paused')
   if (!overwrite && !link.written.includes(fingerprint(campaign.data.description))) {
-    return update({ status: 'conflict', lastError: null })
+    return stop('conflict')
   }
 
   const document = readDocument(docId)
@@ -216,26 +218,19 @@ function copyDocument(docId, link, { modifiedTime = null, overwrite = false }) {
     // or edited in the meantime is not overwritten.
     const latest = readCampaign(link.campaignId)
     if (!latest.ok) return fail(latest.code)
-    if (latest.data.state !== 'draft') return update({ status: 'paused', lastError: null })
-    if (latest.data.description !== campaign.data.description) {
-      return update({ status: 'conflict', lastError: null })
-    }
+    if (latest.data.state !== 'draft') return stop('paused')
+    if (latest.data.description !== campaign.data.description) return stop('conflict')
     // Remember the new text first. If the answer of the API gets lost,
     // our own text must not look like an edit made on the site.
     update({ written: [...link.written.slice(-1), written] })
     const saved = callApi('patch', '/campaign/' + link.campaignId, { description: html })
     if (!saved.ok) return fail(saved.code)
+    update({ status: 'active', written: [written], lastSyncedAt: new Date().toISOString() })
+  } else if (link.status !== 'active' || !link.lastSyncedAt) {
+    update({ status: 'active', written: [written], lastSyncedAt: new Date().toISOString() })
   }
   deleteUnusedImages(campaign.data.campaignFiles || [], html)
-  return update({
-    status: 'active',
-    lastError: null,
-    lastSyncedAt: new Date().toISOString(),
-    title: campaign.data.title,
-    written: [written],
-    warnings,
-    modifiedTime,
-  })
+  return { warnings, linkSaved }
 }
 
 /** @param {string} campaignId */
@@ -246,10 +241,10 @@ function readCampaign(campaignId) {
 /** @param {string} docId @returns {ApiResult} */
 function readDocument(docId) {
   // Suggestions that nobody has accepted yet must not reach the site
-  const [result] = googleFetchAll([
+  return callGoogle(
+    'get',
     `https://docs.googleapis.com/v1/documents/${docId}?includeTabsContent=true&suggestionsViewMode=PREVIEW_WITHOUT_SUGGESTIONS`,
-  ])
-  return result
+  )
 }
 
 /**
@@ -314,19 +309,6 @@ function deleteUnusedImages(files, html) {
   }
 }
 
-/** @param {string[]} urls @returns {ApiResult[]} */
-function googleFetchAll(urls) {
-  const headers = { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }
-  return UrlFetchApp.fetchAll(
-    urls.map((url) => ({ url, headers, muteHttpExceptions: true })),
-  ).map((response) => {
-    const status = response.getResponseCode()
-    if (status === 200) return { ok: true, data: JSON.parse(response.getContentText()) }
-    console.warn(`Google responded with ${status}: ${response.getContentText().slice(0, 500)}`)
-    return { ok: false, code: [403, 404].includes(status) ? 'document_not_accessible' : 'google_unavailable' }
-  })
-}
-
 /** @param {string | null} html */
 function fingerprint(html) {
   return sha256(Utilities.newBlob(describeContent(html)).getBytes())
@@ -353,27 +335,6 @@ function withScriptLock(waitMs, action) {
   } finally {
     lock.releaseLock()
   }
-}
-
-/** @returns {Record<string, CampaignLink>} by document ID */
-function readLinks() {
-  const properties = PropertiesService.getScriptProperties().getProperties()
-  return Object.fromEntries(
-    Object.keys(properties)
-      .filter((key) => key.startsWith(LINK_PREFIX))
-      .map((key) => [key.slice(LINK_PREFIX.length), JSON.parse(properties[key])]),
-  )
-}
-
-/** @param {string} docId @returns {CampaignLink | null} */
-function readLink(docId) {
-  return JSON.parse(PropertiesService.getScriptProperties().getProperty(LINK_PREFIX + docId) || 'null')
-}
-
-/** @param {string} docId @param {CampaignLink} link */
-function saveLink(docId, link) {
-  saveProperty(LINK_PREFIX + docId, link)
-  return link
 }
 
 /** @returns {{ranAt?: number, cleanedAt?: number, error?: string | null}} */
