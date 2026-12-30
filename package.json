@@ -1,0 +1,13 @@
+{
+  "name": "podkrepibg-gdocs-addon",
+  "private": true,
+  "scripts": {
+    "test": "tsc && node --test",
+    "push": "clasp push"
+  },
+  "devDependencies": {
+    "@google/clasp": "^3.4.1",
+    "@types/google-apps-script": "^2.0.19",
+    "typescript": "^5.6.0"
+  }
+}

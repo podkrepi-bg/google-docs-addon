@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <base target="_blank" />
+    <link rel="stylesheet" href="https://ssl.gstatic.com/docs/script/css/add-ons1.css" />
+    <style>
+      body { padding: 12px; }
+      label { display: block; margin: 12px 0 4px; font-weight: bold; }
+      input, select { width: 100%; box-sizing: border-box; }
+      button, .button { margin: 12px 4px 0 0; }
+      [hidden] { display: none !important; }
+      .message { margin: 12px 0; padding: 8px; border-radius: 4px; background: #f1f3f4; }
+      .message.bad { background: #fce8e6; }
+      .footer { margin-top: 24px; }
+    </style>
+  </head>
+  <body>
+    <div id="error" class="message bad" role="alert" hidden></div>
+    <div id="loading" data-t="loading"></div>
+
+    <section id="connect" hidden>
+      <p data-t="connectHelp"></p>
+      <a id="connectLink" class="button action" data-t="connect"></a>
+    </section>
+
+    <section id="setup" hidden>
+      <label for="mode" data-t="mode"></label>
+      <select id="mode">
+        <option value="create" data-t="modeCreate"></option>
+        <option value="link" data-t="modeLink"></option>
+      </select>
+      <div id="tabField">
+        <label for="tab" data-t="tab"></label>
+        <select id="tab"></select>
+      </div>
+      <form id="createForm">
+        <label for="title" data-t="title"></label>
+        <input id="title" required minlength="10" maxlength="200" />
+        <label for="type" data-t="type"></label>
+        <select id="type" required></select>
+        <label for="beneficiary" data-t="beneficiary"></label>
+        <select id="beneficiary" required></select>
+        <a id="newBeneficiary" data-t="newBeneficiary"></a>
+        <label for="organizer" data-t="organizer"></label>
+        <select id="organizer" required></select>
+        <label for="amount" data-t="amount"></label>
+        <input id="amount" type="number" min="1" step="1" required />
+        <button class="action" data-t="create"></button>
+      </form>
+      <form id="linkForm" hidden>
+        <label for="campaign" data-t="campaign"></label>
+        <select id="campaign" required></select>
+        <p class="message" data-t="linkWarning"></p>
+        <button class="action" data-t="link"></button>
+      </form>
+    </section>
+
+    <section id="linked" hidden>
+      <p><b id="campaignTitle"></b></p>
+      <div id="status" class="message"></div>
+      <div id="warnings" class="message" hidden></div>
+      <div id="timerProblem" class="message bad" data-t="timerProblem" hidden></div>
+      <button id="sync" class="action" data-t="sync"></button>
+      <button id="overwrite" class="action" data-t="overwrite" hidden></button>
+      <p><a id="openCampaign" data-t="openCampaign"></a></p>
+      <button id="unlink" data-t="unlink"></button>
+    </section>
+
+    <div class="footer"><button id="disconnect" data-t="disconnect" hidden></button></div>
+
+    <script>
+      const TEXT = {
+        bg: {
+          loading: 'Зареждане…',
+          connectHelp: 'Влезте в Podkrepi.bg, за да създадете кампания от този документ.',
+          connect: 'Вход в Podkrepi.bg',
+          disconnect: 'Изход',
+          mode: 'Действие',
+          modeCreate: 'Нова кампания',
+          modeLink: 'Съществуваща чернова',
+          tab: 'Раздел от документа',
+          title: 'Заглавие',
+          type: 'Вид кампания',
+          beneficiary: 'Бенефициент',
+          newBeneficiary: 'Добавяне на бенефициент в сайта',
+          organizer: 'Организатор',
+          amount: 'Целева сума (EUR)',
+          create: 'Създаване на чернова',
+          campaign: 'Кампания',
+          linkWarning: 'Текстът на документа ще замени сегашното описание на кампанията.',
+          link: 'Свързване',
+          choose: 'Изберете…',
+          sync: 'Синхронизиране сега',
+          overwrite: 'Замяна с текста от документа',
+          openCampaign: 'Отваряне в Podkrepi.bg',
+          unlink: 'Премахване на връзката',
+          unlinkConfirm: 'Документът вече няма да обновява кампанията. Продължавате ли?',
+          overwriteConfirm: 'Промените, направени в сайта, ще бъдат изгубени. Продължавате ли?',
+          active: 'Черновата се обновява автоматично. Последно: ',
+          paused: 'Синхронизирането е спряно, защото кампанията вече не е чернова. Редактирайте я в сайта.',
+          resumable: 'Синхронизирането е спряно. Натиснете „Синхронизиране сега“, за да продължи.',
+          conflict: 'Описанието е променено в сайта. Синхронизирането е спряно, докато изберете кой текст да остане.',
+          error: 'Последното синхронизиране не успя. Ще опитаме отново. ',
+          warnings: 'Не се пренасят или се опростяват: ',
+          table: 'таблици', image: 'изображения', footnote: 'бележки под линия', equation: 'формули',
+          tableOfContents: 'съдържание', other: 'други елементи',
+          not_connected: 'Сесията е изтекла. Влезте отново.',
+          forbidden: 'Профилът Ви няма права на координатор.',
+          document_not_accessible: 'Споделете документа с профила за синхронизация:',
+          document_already_linked: 'Документът вече е свързан с кампания.',
+          document_empty: 'Документът е празен.',
+          document_too_long: 'Текстът е твърде дълъг.',
+          tab_not_found: 'Избраният раздел вече не съществува.',
+          campaign_not_draft: 'Кампанията вече не е чернова.',
+          google_unavailable: 'Няма връзка с Google.',
+          unexpected_error: 'Неочаквана грешка.',
+          campaign_already_linked: 'Кампанията вече е свързана с друг документ.',
+          campaign_not_found: 'Кампанията не е намерена.',
+          busy: 'В момента тече друго синхронизиране. Опитайте след минута.',
+          timerProblem: 'Автоматичното обновяване не работи в момента. Използвайте „Синхронизиране сега“ и се обадете на администратор.',
+          duplicate_title: 'Вече има кампания с такова заглавие.',
+          invalid_form: 'Проверете попълнените полета.',
+          api_unavailable: 'Podkrepi.bg не отговаря. Опитайте отново.',
+        },
+        en: {
+          loading: 'Loading…',
+          connectHelp: 'Sign in to Podkrepi.bg to create a campaign from this document.',
+          connect: 'Sign in to Podkrepi.bg',
+          disconnect: 'Sign out',
+          mode: 'Action',
+          modeCreate: 'New campaign',
+          modeLink: 'Existing draft',
+          tab: 'Document tab',
+          title: 'Title',
+          type: 'Campaign type',
+          beneficiary: 'Beneficiary',
+          newBeneficiary: 'Add a beneficiary on the site',
+          organizer: 'Organizer',
+          amount: 'Target amount (EUR)',
+          create: 'Create draft',
+          campaign: 'Campaign',
+          linkWarning: 'The text of this document will replace the current campaign description.',
+          link: 'Link',
+          choose: 'Choose…',
+          sync: 'Sync now',
+          overwrite: 'Replace with the document text',
+          openCampaign: 'Open in Podkrepi.bg',
+          unlink: 'Remove link',
+          unlinkConfirm: 'This document will no longer update the campaign. Continue?',
+          overwriteConfirm: 'Changes made on the site will be lost. Continue?',
+          active: 'The draft is updated automatically. Last sync: ',
+          paused: 'Sync has stopped because the campaign is no longer a draft. Edit it on the site.',
+          resumable: 'Sync has stopped. Select "Sync now" to continue.',
+          conflict: 'The description was edited on the site. Sync has stopped until you choose which text to keep.',
+          error: 'The last sync failed. We will try again. ',
+          warnings: 'Left out or simplified: ',
+          table: 'tables', image: 'images', footnote: 'footnotes', equation: 'equations',
+          tableOfContents: 'table of contents', other: 'other elements',
+          not_connected: 'Your session has expired. Sign in again.',
+          forbidden: 'Your account is not a coordinator.',
+          document_not_accessible: 'Share this document with the sync account:',
+          document_already_linked: 'This document is already linked to a campaign.',
+          document_empty: 'The document is empty.',
+          document_too_long: 'The text is too long.',
+          tab_not_found: 'The selected tab no longer exists.',
+          campaign_not_draft: 'The campaign is no longer a draft.',
+          google_unavailable: 'Google could not be reached.',
+          unexpected_error: 'Unexpected error.',
+          campaign_already_linked: 'This campaign is linked to another document.',
+          campaign_not_found: 'The campaign was not found.',
+          busy: 'Another sync is running. Try again in a minute.',
+          timerProblem: 'Automatic updates are not working right now. Use "Sync now" and tell an administrator.',
+          duplicate_title: 'A campaign with this title already exists.',
+          invalid_form: 'Check the fields of the form.',
+          api_unavailable: 'Podkrepi.bg is not responding. Try again.',
+        },
+      }
+      const REFRESH_MS = 60000
+      let t = TEXT.bg
+      let state
+      let timer
+
+      const $ = (id) => document.getElementById(id)
+      const show = (id, visible) => ($(id).hidden = !visible)
+      const run = (name, ...args) =>
+        new Promise((resolve, reject) =>
+          google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[name](...args),
+        )
+
+      function showOnly(section) {
+        for (const id of ['loading', 'connect', 'setup', 'linked']) show(id, id === section)
+        show('disconnect', section === 'setup' || section === 'linked')
+      }
+
+      function showError(code) {
+        $('error').textContent = code ? t[code] || t.api_unavailable : ''
+        show('error', Boolean(code))
+      }
+
+      /** Runs a server function that returns {ok, data} or {ok, code}, with buttons disabled */
+      async function request(name, ...args) {
+        showError()
+        const buttons = [...document.querySelectorAll('button')]
+        buttons.forEach((button) => (button.disabled = true))
+        try {
+          const result = await run(name, ...args)
+          if (result.ok) return result
+          if (result.code === 'not_connected') await load()
+          showError(result.code)
+        } catch (error) {
+          console.error(error)
+          showError('api_unavailable')
+        } finally {
+          buttons.forEach((button) => (button.disabled = false))
+        }
+      }
+
+      function fill(id, options, placeholder) {
+        const items = placeholder ? [{ id: '', name: t.choose }, ...options] : options
+        $(id).replaceChildren(...items.map(({ id, name }) => new Option(name, id)))
+      }
+
+      async function load() {
+        clearTimeout(timer)
+        state = await run('getState')
+        t = state.locale === 'bg' ? TEXT.bg : TEXT.en
+        document.querySelectorAll('[data-t]').forEach((el) => (el.textContent = t[el.dataset.t]))
+
+        if (!state.connected) {
+          $('connectLink').href = state.authorizationUrl
+          showOnly('connect')
+          return
+        }
+        if (state.link.ok) return showLink(state.link.data)
+        if (state.link.code === 'document_not_linked') return showSetup()
+        showOnly('')
+        show('disconnect', true)
+        showError(state.link.code)
+      }
+
+      async function waitForSignIn() {
+        clearTimeout(timer)
+        if (await run('isConnected').catch(() => false)) return load()
+        timer = setTimeout(waitForSignIn, 3000)
+      }
+
+      async function showSetup() {
+        clearTimeout(timer)
+        fill('tab', state.tabs)
+        $('tab').value = state.activeTabId
+        show('tabField', state.tabs.length > 1)
+        $('title').value = state.title
+        $('newBeneficiary').href = state.siteUrl + '/admin/beneficiary/create'
+        showOnly('setup')
+        const options = await request('getFormOptions')
+        if (!options) return
+        fill('type', options.data.types, true)
+        fill('beneficiary', options.data.beneficiaries, true)
+        fill('organizer', options.data.organizers, true)
+      }
+
+      function showLink(link) {
+        clearTimeout(timer)
+        const draft = link.campaign.state === 'draft'
+        $('campaignTitle').textContent = link.campaign.title
+        $('openCampaign').href = `${state.siteUrl}/admin/campaigns/edit/${link.campaign.id}`
+
+        let status = t[link.status]
+        if (link.status === 'active') {
+          status += link.lastSyncedAt ? new Date(link.lastSyncedAt).toLocaleString() : '–'
+        }
+        if (link.status === 'paused' && draft) status = t.resumable
+        if (link.status === 'error' && link.lastError) status += t[link.lastError] || ''
+        if (link.lastError === 'document_not_accessible') status += ' ' + state.syncAccount
+        if (link.status === 'error' && link.errorDetail) status += ' (' + link.errorDetail + ')'
+        $('status').textContent = status
+        $('status').classList.toggle('bad', ['conflict', 'error'].includes(link.status))
+
+        $('warnings').textContent = t.warnings + link.warnings.map((name) => t[name]).join(', ')
+        show('warnings', link.warnings.length > 0)
+        show('timerProblem', draft && link.timerProblem)
+        show('sync', draft && link.status !== 'conflict')
+        show('overwrite', draft && link.status === 'conflict')
+        showOnly('linked')
+
+        timer = setTimeout(async () => {
+          const result = await run('getLink').catch(() => null)
+          // Keep the last known status while the API is briefly unavailable
+          if (result && result.ok) showLink(result.data)
+          else if (result && ['not_connected', 'document_not_linked'].includes(result.code)) start()
+          else showLink(link)
+        }, REFRESH_MS)
+      }
+
+      async function start() {
+        try {
+          await load()
+        } catch (error) {
+          console.error(error)
+          showOnly('')
+          showError('api_unavailable')
+        }
+      }
+
+      $('connectLink').onclick = () => void waitForSignIn()
+      $('mode').onchange = async () => {
+        const create = $('mode').value === 'create'
+        show('createForm', create)
+        show('linkForm', !create)
+        if (create) return
+        const campaigns = await request('getCampaignOptions')
+        if (campaigns) {
+          fill('campaign', campaigns.data, true)
+        }
+      }
+      $('createForm').onsubmit = async (event) => {
+        event.preventDefault()
+        const result = await request('createCampaign', {
+          title: $('title').value.trim(),
+          campaignTypeId: $('type').value,
+          beneficiaryId: $('beneficiary').value,
+          organizerId: $('organizer').value,
+          targetAmount: Number($('amount').value),
+          tabId: $('tab').value,
+        })
+        if (result) showLink(result.data)
+      }
+      $('linkForm').onsubmit = async (event) => {
+        event.preventDefault()
+        const result = await request('linkCampaign', $('campaign').value, $('tab').value)
+        if (result) showLink(result.data)
+      }
+      $('sync').onclick = async () => {
+        const result = await request('syncNow', false)
+        if (result) showLink(result.data)
+      }
+      $('overwrite').onclick = async () => {
+        if (!confirm(t.overwriteConfirm)) return
+        const result = await request('syncNow', true)
+        if (result) showLink(result.data)
+      }
+      $('unlink').onclick = async () => {
+        if (confirm(t.unlinkConfirm) && (await request('unlinkCampaign'))) await start()
+      }
+      $('disconnect').onclick = async () => {
+        await run('disconnect').catch(console.error)
+        await start()
+      }
+      start()
+    </script>
+  </body>
+</html>
